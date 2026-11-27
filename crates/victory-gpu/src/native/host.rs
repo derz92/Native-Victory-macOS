@@ -434,13 +434,22 @@ impl<B: GraphicsBackend> NativeHost<B> {
         if d[1] != 4 || mip != 0 {
             return None;
         }
+        // Only these view formats can show a plane (the match below); checked first, so a
+        // colour texture's view (most of a frame's image entries) does not read the title's
+        // resource description, which costs tens of microseconds, at every mirror.
+        let requested = super::descriptors::format(d[0])?;
+        if !matches!(
+            requested,
+            Format::R32Float | Format::R32Uint | Format::R16Unorm | Format::R16Uint | Format::R8Uint
+        ) {
+            return None;
+        }
         if !self.depths.borrow().contains_key(&resource) {
             let desc = texture_info_of(resource)?.desc()?;
             self.register_depth(resource, depth, &desc);
         }
         let desc = self.depths.borrow().get(&resource)?.1;
         let physical = twin::plane_formats(desc.format)?.get(plane as usize)?.0;
-        let requested = super::descriptors::format(d[0])?;
         let format = match (physical, requested) {
             (Format::R32Float, Format::R32Float | Format::R32Uint)
             | (Format::R16Unorm, Format::R16Unorm | Format::R16Uint)
