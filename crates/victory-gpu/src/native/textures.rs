@@ -2395,12 +2395,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // a time budget so world streaming (thousands of blank textures) never stalls submissions;
         // the ones that changed lately first, then the blank ones.
         let started = std::time::Instant::now();
+        // `VICTORY_PROBE_PER_FRAME=1`: the probes' time is a budget per presented frame (two of
+        // `PROBE_BUDGET`, one a round) instead of per submission (about 17 a world frame).
+        let budget = match budget {
+            Some(b) if env_set!("VICTORY_PROBE_PER_FRAME") => {
+                let frame = crate::frame::current();
+                if self.probe_frame.0 != frame {
+                    self.probe_frame = (frame, std::time::Duration::ZERO);
+                }
+                Some(b.saturating_sub(self.probe_frame.1 / 2))
+            }
+            b => b,
+        };
         let until = budget.map(|budget| started + budget);
         probe_round(&pools, &mut self.textures, &mut self.hot_keys, &mut self.hot_cursor, until, Some(self.sync_serial), &mut self.probe_buf, &mut dirty);
         // The blank ones get a budget of their own: a busy movie must not starve its next planes.
         let hot = std::time::Instant::now();
         let until = budget.map(|budget| hot + budget);
         probe_round(&pools, &mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, None, &mut self.probe_buf, &mut dirty);
+        self.probe_frame.1 += started.elapsed();
         sync_phase(lock_traced(), 3, started);
         if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
             SyncCost { probe: [hot - started, hot.elapsed()], hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
