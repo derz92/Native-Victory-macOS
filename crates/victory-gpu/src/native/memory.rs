@@ -37,6 +37,9 @@ struct Map {
     offset: usize,
 }
 
+/// [`Inner::resolved`]'s answers by (address, length): (pool id, offset in the pool), or none.
+type Resolved = std::collections::HashMap<(usize, usize), Option<(usize, usize)>>;
+
 #[derive(Default)]
 struct Inner {
     pools: BTreeMap<usize, PoolInfo>,
@@ -50,6 +53,9 @@ struct Inner {
     /// the same large views' signatures thousands of times between two changes of the table, and
     /// each walks every mapping the view spans (`mir_resolve` about 50 ms a frame).
     signatures: (u64, std::collections::HashMap<(usize, usize), Option<u64>>),
+    /// [`PoolTable::resolve`]s at generation `.0`, by range, for the same reason: a large view's
+    /// resolve walks every mapping it spans.
+    resolved: (u64, Resolved),
 }
 
 impl Inner {
@@ -109,27 +115,43 @@ impl PoolTable {
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
         );
-        let g = self.lock();
-        let (&at, m) = g.maps.range(..=addr).next_back()?;
-        if addr >= at + m.len {
-            return None;
+        let mut g = self.lock();
+        let generation = g.generation;
+        if g.resolved.0 != generation {
+            g.resolved = (generation, Default::default());
         }
-        let end = addr.checked_add(len)?;
-        let (mut title_end, mut pool_end) = (at + m.len, m.offset + m.len);
-        while end > title_end {
-            let next = g.maps.get(&title_end)?;
-            // An empty mapping continues nothing: without this the walk would not advance.
-            if next.len == 0 || next.pool != m.pool || next.offset != pool_end {
-                return None;
+        // (pool id, byte offset of `addr` in the pool), or none.
+        let found = match g.resolved.1.get(&(addr, len)) {
+            Some(&known) => known,
+            None => {
+                let walk = |g: &Inner| -> Option<(usize, usize)> {
+                    let (&at, m) = g.maps.range(..=addr).next_back()?;
+                    if addr >= at + m.len {
+                        return None;
+                    }
+                    let end = addr.checked_add(len)?;
+                    let (mut title_end, mut pool_end) = (at + m.len, m.offset + m.len);
+                    while end > title_end {
+                        let next = g.maps.get(&title_end)?;
+                        // An empty mapping continues nothing: without this the walk would not advance.
+                        if next.len == 0 || next.pool != m.pool || next.offset != pool_end {
+                            return None;
+                        }
+                        title_end += next.len;
+                        pool_end += next.len;
+                    }
+                    Some((m.pool, m.offset + (addr - at)))
+                };
+                let found = walk(&g);
+                if g.resolved.1.len() < 1 << 16 {
+                    g.resolved.1.insert((addr, len), found);
+                }
+                found
             }
-            title_end += next.len;
-            pool_end += next.len;
-        }
-        let pool = g.pools.get(&m.pool)?;
-        Some((
-            pool.clone(),
-            (pool.base + m.offset + (addr - at)) as *const u8,
-        ))
+        };
+        let (id, offset) = found?;
+        let pool = g.pools.get(&id)?;
+        Some((pool.clone(), (pool.base + offset) as *const u8))
     }
 
     /// The mappings over `[start, end)`, cut to it, in title order: `(title address, length,
@@ -377,6 +399,25 @@ mod tests {
         assert!(back.is_some() && back != remapped, "a cached value is not served after a change");
         t.unmapped(0x7010_0000, 0x1000);
         assert_eq!(t.signature(0x7000_0000, 0x20_0000), None, "a hole gives none");
+    }
+
+    /// A cached resolve is never served after the table changed.
+    #[test]
+    fn a_resolve_follows_every_change_of_the_table() {
+        let t = PoolTable::default();
+        let (p, q) = (pool(1), pool(2));
+        t.pool_created(&p);
+        t.pool_created(&q);
+        t.mapped(0x7000_0000, 0x20_0000, &p, 0);
+        let at = |t: &PoolTable| t.resolve(0x7000_0000, 0x20_0000).map(|(i, ptr)| (i.id, ptr as usize));
+        assert_eq!(at(&t), Some((1, p.base)));
+        assert_eq!(at(&t), Some((1, p.base)), "unchanged table: the same answer");
+        t.mapped(0x7010_0000, 0x1000, &q, 0);
+        assert_eq!(at(&t), None, "a range now across two pools is refused");
+        t.mapped(0x7010_0000, 0x1000, &p, 0x10_0000);
+        assert_eq!(at(&t), Some((1, p.base)), "contiguous again");
+        t.pool_released(&p);
+        assert_eq!(at(&t), None, "a released pool resolves to nothing");
     }
 
     #[test]
