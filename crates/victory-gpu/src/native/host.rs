@@ -434,9 +434,10 @@ impl<B: GraphicsBackend> NativeHost<B> {
         if d[1] != 4 || mip != 0 {
             return None;
         }
-        // Only these view formats can show a plane (the match below); checked first, so a
-        // colour texture's view (most of a frame's image entries) does not read the title's
-        // resource description, which costs tens of microseconds, at every mirror.
+        // Only these view formats can show a plane (the match below), and a view in a depth
+        // format still registers its texture as before; checked first, so a colour texture's
+        // view (most of a frame's image entries) does not read the title's resource description,
+        // which costs tens of microseconds, at every mirror.
         let requested = super::descriptors::format(d[0])?;
         if !(requested.is_depth()
             || matches!(
@@ -1429,8 +1430,6 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// Undecodable records and image or sampler views the host cannot make still leave the entry
     /// as it was: a buffer in a texture or sampler entry is not something to hand the GPU.
     pub fn mirror(&self, handle: u64) -> Result<bool, String> {
-        #[cfg(target_os = "macos")]
-        let _mirror = Timer::counted(Metric::Mirror, Metric::Mirrors);
         let found = self.heaps.borrow().iter().find_map(|h| {
             let at = handle.checked_sub(h.start)?;
             let index = (at / Self::step(h.kind)) as usize;
@@ -1449,6 +1448,23 @@ impl<B: GraphicsBackend> NativeHost<B> {
             frame_time::count(Metric::MirrorSame, 1);
             return Ok(true);
         }
+        self.mirror_record(&heap, index, record, memory, epoch)
+    }
+
+    /// [`Self::mirror`] of entry `index` of `heap` holding `record`, read at memory generation
+    /// `memory` and resource epoch `epoch`, already known not to be current: what a table check
+    /// that has just read the entries itself calls, without a heap search or a second read of the
+    /// entry (a system call each, about 80k a world frame).
+    fn mirror_record(
+        &self,
+        heap: &Rc<NativeHeap<B>>,
+        index: usize,
+        record: [u8; 12],
+        memory: u64,
+        epoch: u64,
+    ) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        let _mirror = Timer::counted(Metric::Mirror, Metric::Mirrors);
         heap.mirrored.borrow_mut().remove(&index);
         heap.spanned.borrow_mut().remove(&index);
         heap.unmapped.borrow_mut().remove(&index);
@@ -1826,7 +1842,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 changed += 1;
                 // shortcut: views of resources the host has not realized yet are not made here
                 // (`glue::mirror` does that for device writes); such an entry stays as it was.
-                match self.mirror(handle) {
+                // The entry's record was read with the span above: no second read or heap search.
+                match self.mirror_record(h, index, record, pool_gen, res_gen) {
                     Ok(true) => {}
                     Ok(false) => {
                         h.pending_mirror

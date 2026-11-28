@@ -955,3 +955,34 @@ fn covered_clear_reads_the_environment_switch() {
     let f = CoveredCopies::new();
     assert_eq!(f.title.covered_clear, std::env::var("VICTORY_COVERED_CLEAR").as_deref() != Ok("0"));
 }
+
+/// A table check mirrors the record its span read gave. If the title rewrote the entry after
+/// that read (so the entry was built from a stale record), the stamp names the stale record, and
+/// the next check sees the new one and rebuilds the entry from it.
+#[test]
+fn an_entry_mirrored_from_a_stale_record_is_rebuilt_at_the_next_check() {
+    let h = NativeHost::new(Recording::default());
+    let (a, b) = (Rc::new(11), Rc::new(22));
+    let (key_a, key_b) = (Rc::as_ptr(&a) as usize, Rc::as_ptr(&b) as usize);
+    h.register_texture(key_a, &a);
+    h.register_texture(key_b, &b);
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, handle, 1).unwrap();
+    let write = |key| crate::descriptor::create_srv(std::ptr::null_mut(), key as _, std::ptr::null(), handle);
+    write(key_a);
+    let stale = record_at(handle);
+    let (memory, epoch) = (h.memory.generation(), h.resources_epoch.get());
+    // The title writes another view after the check read the span ...
+    write(key_b);
+    // ... and the check mirrors the record it read.
+    assert!(h.mirror_record(&heap, 0, stale, memory, epoch).unwrap());
+    assert_eq!(heap.heap.borrow()[&0], (11, u32::MAX), "built from the record the check read");
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    h.remirror_tables(&roots, None);
+    assert_eq!(heap.heap.borrow()[&0], (22, u32::MAX), "the next check follows the new record");
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.backend.writes.get(), 2, "and is current after that");
+    crate::descriptor::forget(key_a);
+    crate::descriptor::forget(key_b);
+}
