@@ -438,10 +438,12 @@ impl<B: GraphicsBackend> NativeHost<B> {
         // colour texture's view (most of a frame's image entries) does not read the title's
         // resource description, which costs tens of microseconds, at every mirror.
         let requested = super::descriptors::format(d[0])?;
-        if !matches!(
-            requested,
-            Format::R32Float | Format::R32Uint | Format::R16Unorm | Format::R16Uint | Format::R8Uint
-        ) {
+        if !(requested.is_depth()
+            || matches!(
+                requested,
+                Format::R32Float | Format::R32Uint | Format::R16Unorm | Format::R16Uint | Format::R8Uint
+            ))
+        {
             return None;
         }
         if !self.depths.borrow().contains_key(&resource) {
